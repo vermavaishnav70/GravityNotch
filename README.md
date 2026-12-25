@@ -31,6 +31,22 @@
 
 ---
 
+## ⚡ Changes in This Fork
+
+- **Event-driven Coding Agents monitor (`AntigravityAgentMonitor`)**: replaced continuous `0.75s / 1.5s / 5s` polling timers with macOS `FSEvents` (`AgentFSWatcher`), watching only relevant transcript, annotation, SQLite metadata, and `cli-*.log` paths.
+- **Zero-idle timer & incremental caching**: state timeouts now use a single one-shot in-memory timer (`resolveFromCacheOnly()`), with cached brain directory `mtime`/candidate maps, DB/WAL/`.pbtxt` metadata caching, and `cli-*.log` caching keyed by `(mtime, size)`.
+- **Per-agent toggles (Antigravity-only by default)**: added **Monitor Antigravity** (`true`), **Monitor Claude Code** (`false`), and **Monitor Codex** (`false`) under **Settings → Coding Agents → Configure Coding Agents**. With Claude Code and Codex disabled, their parsers and `detectRunningAgentProcesses()` (`sysctl` / `proc_pidpath`) are completely skipped; when enabled, process checks are throttled to `8s` active / `15s` idle.
+- **Hard cancellation when disabled**: toggling off **Coding Agents** (`showAgentsTab`) now gates live activity, indicator dots, and speech bubbles, immediately stopping `FSEvents`, cancelling in-flight tasks, invalidating timers, and clearing caches.
+- **30 FPS visualizer cap**: capped `AudioSpectrumView`'s `TimelineView` to `minimumInterval: 1.0 / 30.0` (matches the rest of the app). To disable the closed-notch visualizer entirely (since the upstream Settings toggle is disabled), run:
+  ```bash
+  defaults write ~/Library/Preferences/theboringteam.boringnotch.plist useMusicVisualizer -bool false
+  ```
+- **Custom branding**: replaced the app icon (`AppIcon.appiconset` + `logo2.imageset`) with a native macOS obsidian liquid-glass Dynamic Island squircle, and replaced the `sparkle` menu bar icon with a custom template pill/waveform glyph (`MenuBarIcon.imageset`).
+
+**Measured impact (macOS, Release build):** `AntigravityAgentMonitor` dropped to **`0.0%` CPU** (0 samples in 3s `sample` trace), and steady-state CPU with music playing dropped from **`~15–18%`** to **`~6–8%`** (`~113 MB` RAM).
+
+---
+
 ## ⬇️ Download for macOS
 
 **[Download GravityNotch.dmg](https://github.com/adrielakak/GravityNotch/releases/latest/download/GravityNotch.dmg)** (macOS 14 Sonoma or later · Apple Silicon and Intel)
