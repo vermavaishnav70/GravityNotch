@@ -12,6 +12,7 @@ import AVFoundation
 import Carbon.HIToolbox
 import Combine
 import CoreAudio
+import CoreServices
 import Defaults
 import IOKit.pwr_mgt
 import OSLog
@@ -6827,6 +6828,84 @@ struct AgentSessionSnapshot: Identifiable, Equatable {
     }
 }
 
+private final class AgentFSWatcher: @unchecked Sendable {
+    private var stream: FSEventStreamRef?
+    private let queue = DispatchQueue(label: "com.gravitynotch.agent-fsevents", qos: .utility)
+    private let handler: @Sendable ([String], Bool) -> Void
+
+    init(paths: [String], latency: CFTimeInterval = 0.3, onEvents: @escaping @Sendable ([String], Bool) -> Void) {
+        self.handler = onEvents
+        let validPaths = paths.filter { !$0.isEmpty }
+        guard !validPaths.isEmpty else { return }
+
+        var context = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+        let callback: FSEventStreamCallback = { _, clientCallBackInfo, numEvents, eventPaths, eventFlags, _ in
+            guard let clientCallBackInfo else { return }
+            let watcher = Unmanaged<AgentFSWatcher>.fromOpaque(clientCallBackInfo).takeUnretainedValue()
+            let cfPaths = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue()
+            let count = CFArrayGetCount(cfPaths)
+            var paths: [String] = []
+            paths.reserveCapacity(numEvents)
+            var needsFullRescan = false
+            let rescanMask = FSEventStreamEventFlags(
+                kFSEventStreamEventFlagMustScanSubDirs
+                    | kFSEventStreamEventFlagUserDropped
+                    | kFSEventStreamEventFlagKernelDropped
+                    | kFSEventStreamEventFlagRootChanged
+            )
+            for i in 0..<numEvents {
+                if (eventFlags[i] & rescanMask) != 0 {
+                    needsFullRescan = true
+                }
+                if i < count, let rawPtr = CFArrayGetValueAtIndex(cfPaths, i) {
+                    let str = Unmanaged<CFString>.fromOpaque(rawPtr).takeUnretainedValue() as String
+                    paths.append(str)
+                }
+            }
+            watcher.handler(paths, needsFullRescan)
+        }
+
+        let flags = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagUseCFTypes
+                | kFSEventStreamCreateFlagFileEvents
+                | kFSEventStreamCreateFlagNoDefer
+                | kFSEventStreamCreateFlagIgnoreSelf
+        )
+        guard let stream = FSEventStreamCreate(
+            kCFAllocatorDefault,
+            callback,
+            &context,
+            validPaths as CFArray,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            latency,
+            flags
+        ) else { return }
+
+        self.stream = stream
+        FSEventStreamSetDispatchQueue(stream, queue)
+        FSEventStreamStart(stream)
+    }
+
+    func stop() {
+        guard let stream else { return }
+        self.stream = nil
+        FSEventStreamStop(stream)
+        FSEventStreamSetDispatchQueue(stream, nil)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+    }
+
+    deinit {
+        stop()
+    }
+}
+
 @MainActor
 final class AntigravityAgentMonitor: ObservableObject {
     static let shared = AntigravityAgentMonitor()
@@ -6887,14 +6966,91 @@ final class AntigravityAgentMonitor: ObservableObject {
         }
     }
 
-    private var timer: Timer?
-    private var currentPollInterval: TimeInterval = 0
+    private struct DirtyState: Sendable {
+        var fullAntigravityScan: Bool = false
+        var antigravityIDs: Set<String> = []
+        var antigravityMetaDirty: Bool = false
+        var antigravityLogsDirty: Bool = false
+        var claudeDirty: Bool = false
+        var codexDirty: Bool = false
+
+        static func full(antigravity: Bool, claude: Bool, codex: Bool) -> DirtyState {
+            DirtyState(
+                fullAntigravityScan: antigravity,
+                antigravityIDs: [],
+                antigravityMetaDirty: antigravity,
+                antigravityLogsDirty: antigravity,
+                claudeDirty: claude,
+                codexDirty: codex
+            )
+        }
+
+        var hasAnyWork: Bool {
+            fullAntigravityScan
+                || !antigravityIDs.isEmpty
+                || antigravityMetaDirty
+                || antigravityLogsDirty
+                || claudeDirty
+                || codexDirty
+        }
+
+        mutating func merge(_ other: DirtyState) {
+            if other.fullAntigravityScan { fullAntigravityScan = true }
+            if !other.antigravityIDs.isEmpty { antigravityIDs.formUnion(other.antigravityIDs) }
+            if other.antigravityMetaDirty { antigravityMetaDirty = true }
+            if other.antigravityLogsDirty { antigravityLogsDirty = true }
+            if other.claudeDirty { claudeDirty = true }
+            if other.codexDirty { codexDirty = true }
+        }
+    }
+
+    private struct AntigravityCandidateInfo: Sendable {
+        let id: String
+        let url: URL
+        let diffURL: URL
+        let isCompactDiff: Bool
+        let modDate: Date
+        let fileSize: Int
+    }
+
+    private struct CachedAntigravityMeta: Sendable {
+        let meta: AntigravitySummaryMeta
+        let pbtxtModDate: Date?
+        let pbtxtSize: Int
+    }
+
+    private struct CachedAbortLogEntry: Sendable {
+        let modDate: Date
+        let fileSize: Int
+        let events: AntigravityAbortEvents
+    }
+
+    private struct MonitorDiskCache: Sendable {
+        var brainDirModDate: Date? = nil
+        var antigravityCandidates: [String: AntigravityCandidateInfo] = [:]
+        var dbModDate: Date? = nil
+        var dbSize: Int = 0
+        var dbWalModDate: Date? = nil
+        var dbWalSize: Int = 0
+        var antigravityMetaByID: [String: CachedAntigravityMeta] = [:]
+        var abortLogCache: [String: CachedAbortLogEntry] = [:]
+        var lastAbortEvents: AntigravityAbortEvents = AntigravityAbortEvents()
+        var lastAntigravitySelectedIDs: [String] = []
+    }
+
+    private var stateTransitionTimer: Timer?
+    private var fsWatcher: AgentFSWatcher?
+    private var watchedPathsSignature: [String] = []
+    private var refreshTask: Task<Void, Never>?
+    private var debounceTask: Task<Void, Never>?
+    private var pendingDirty = DirtyState()
+    private var diskCache = MonitorDiskCache()
     private var settingsCancellable: AnyCancellable?
     private var maxContextWindow: Double = 1_000_000.0
     private var sessionCache: [String: CachedSessionEntry] = [:]
     private var isRefreshing: Bool = false
     private var lastProcessCheckDate: Date = .distantPast
-    private var cachedRunningProcesses: (claude: Bool, codex: Bool) = (true, true)
+    private var cachedRunningProcesses: (claude: Bool, codex: Bool) = (false, false)
     /// A session picked by hand stays selected for a while, then the notch follows the live agent again
     private var selectionPinnedUntil: Date = .distantPast
 
@@ -6935,55 +7091,344 @@ final class AntigravityAgentMonitor: ObservableObject {
         AgentSessionSnapshot.formatCompactTokens(totalOutputTokens)
     }
 
-    private var isMonitoringEnabled: Bool {
-        Defaults[.showAgentsTab] || Defaults[.enableAgentLiveActivity] || Defaults[.agentSpeechBubbles]
+    private var hasAnyEnabledAgent: Bool {
+        Defaults[.monitorAntigravityAgent] || Defaults[.monitorClaudeCodeAgent] || Defaults[.monitorCodexAgent]
     }
 
-    private func schedulePolling() {
-        guard isMonitoringEnabled else {
-            timer?.invalidate()
-            timer = nil
-            currentPollInterval = 0
-            completionPulseResetTask?.cancel()
-            completionPulseResetTask = nil
-            sessionCache.removeAll()
-            if !sessions.isEmpty { sessions = [] }
-            if isActive { isActive = false }
-            if isWorkingNow { isWorkingNow = false }
-            if activeAgentCount != 0 { activeAgentCount = 0 }
-            if completedPulseSessionID != nil { completedPulseSessionID = nil }
-            if selectedSessionID != nil { selectedSessionID = nil }
-            syncSummaryProperties()
-            return
-        }
-        // Keep 0.75 s responsiveness while actively working (so sequential file edits show one by one),
-        // 1.5 s while an agent session lingers active, and 5 s when idle.
-        let desired: TimeInterval = isWorkingNow ? 0.75 : (isActive ? 1.5 : 5.0)
-        guard desired != currentPollInterval || timer == nil else { return }
-        timer?.invalidate()
-        currentPollInterval = desired
-        let pollTimer = Timer.scheduledTimer(withTimeInterval: desired, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.refresh()
+    private var isMonitoringEnabled: Bool {
+        Defaults[.showAgentsTab] && hasAnyEnabledAgent
+    }
+
+    private func desiredWatchPaths() -> [String] {
+        let home = Self.realHomeDirectory()
+        let fm = FileManager.default
+        var paths: [String] = []
+
+        func appendExistingOrParent(_ primary: String, fallback: String) {
+            if fm.fileExists(atPath: primary) {
+                paths.append(URL(fileURLWithPath: primary).resolvingSymlinksInPath().path)
+            } else if fm.fileExists(atPath: fallback) {
+                paths.append(URL(fileURLWithPath: fallback).resolvingSymlinksInPath().path)
             }
         }
-        pollTimer.tolerance = isWorkingNow ? 0.1 : (isActive ? 0.2 : 1.0)
-        timer = pollTimer
+
+        if Defaults[.monitorAntigravityAgent] {
+            appendExistingOrParent("\(home)/.gemini/antigravity", fallback: "\(home)/.gemini")
+        }
+        if Defaults[.monitorClaudeCodeAgent] {
+            appendExistingOrParent("\(home)/.claude/projects", fallback: "\(home)/.claude")
+        }
+        if Defaults[.monitorCodexAgent] {
+            appendExistingOrParent("\(home)/.codex/sessions", fallback: "\(home)/.codex")
+        }
+        return paths
+    }
+
+    private func stopMonitoring() {
+        fsWatcher?.stop()
+        fsWatcher = nil
+        watchedPathsSignature = []
+        stateTransitionTimer?.invalidate()
+        stateTransitionTimer = nil
+        debounceTask?.cancel()
+        debounceTask = nil
+        refreshTask?.cancel()
+        refreshTask = nil
+        isRefreshing = false
+        completionPulseResetTask?.cancel()
+        completionPulseResetTask = nil
+        pendingDirty = DirtyState()
+        sessionCache.removeAll()
+        diskCache = MonitorDiskCache()
+        lastProcessCheckDate = .distantPast
+        cachedRunningProcesses = (false, false)
+        if !sessions.isEmpty { sessions = [] }
+        if isActive { isActive = false }
+        if isWorkingNow { isWorkingNow = false }
+        if activeAgentCount != 0 { activeAgentCount = 0 }
+        if completedPulseSessionID != nil { completedPulseSessionID = nil }
+        if selectedSessionID != nil { selectedSessionID = nil }
+        syncSummaryProperties()
+    }
+
+    private func configureMonitoring(triggerFullRefresh: Bool) {
+        guard isMonitoringEnabled else {
+            stopMonitoring()
+            return
+        }
+        let watchPaths = desiredWatchPaths()
+        if fsWatcher == nil || watchPaths != watchedPathsSignature {
+            fsWatcher?.stop()
+            watchedPathsSignature = watchPaths
+            fsWatcher = AgentFSWatcher(paths: watchPaths, latency: 0.25) { [weak self] paths, needsFullRescan in
+                Task { @MainActor [weak self] in
+                    self?.handleFSEvents(paths: paths, needsFullRescan: needsFullRescan)
+                }
+            }
+        }
+        if triggerFullRefresh {
+            pendingDirty.merge(
+                .full(
+                    antigravity: Defaults[.monitorAntigravityAgent],
+                    claude: Defaults[.monitorClaudeCodeAgent],
+                    codex: Defaults[.monitorCodexAgent]
+                )
+            )
+            refresh()
+        }
+    }
+
+    private func handleFSEvents(paths: [String], needsFullRescan: Bool) {
+        guard isMonitoringEnabled else { return }
+
+        let home = Self.realHomeDirectory()
+        let agRoot = URL(fileURLWithPath: "\(home)/.gemini/antigravity").resolvingSymlinksInPath().path
+        let brainRoot = "\(agRoot)/brain"
+        let brainPrefix = "\(brainRoot)/"
+        let annotationsPrefix = "\(agRoot)/annotations/"
+        let dbPrefix = "\(agRoot)/conversation_summaries.db"
+        let logPrefix = "\(agRoot)/log/"
+        let claudePrefix = URL(fileURLWithPath: "\(home)/.claude/projects").resolvingSymlinksInPath().path
+        let codexPrefix = URL(fileURLWithPath: "\(home)/.codex/sessions").resolvingSymlinksInPath().path
+
+        let monAG = Defaults[.monitorAntigravityAgent]
+        let monClaude = Defaults[.monitorClaudeCodeAgent]
+        let monCodex = Defaults[.monitorCodexAgent]
+
+        var delta = DirtyState()
+
+        if needsFullRescan {
+            delta.merge(.full(antigravity: monAG, claude: monClaude, codex: monCodex))
+        }
+
+        for path in paths {
+            if monAG {
+                if path.hasPrefix(brainPrefix) {
+                    let rel = path.dropFirst(brainPrefix.count)
+                    let id = String(rel.prefix { $0 != "/" })
+                    if !id.isEmpty {
+                        if !rel.contains("/")
+                            || rel.hasSuffix("/transcript.jsonl")
+                            || rel.hasSuffix("/transcript_full.jsonl")
+                            || rel.hasSuffix("/.system_generated/logs") {
+                            delta.antigravityIDs.insert(id)
+                        }
+                    }
+                } else if path == brainRoot || path == agRoot {
+                    delta.fullAntigravityScan = true
+                } else if path.hasPrefix(annotationsPrefix) && path.hasSuffix(".pbtxt") {
+                    delta.antigravityMetaDirty = true
+                } else if path.hasPrefix(dbPrefix) {
+                    delta.antigravityMetaDirty = true
+                } else if path.hasPrefix(logPrefix) {
+                    let name = URL(fileURLWithPath: path).lastPathComponent
+                    if name.hasPrefix("cli-") && name.hasSuffix(".log") {
+                        delta.antigravityLogsDirty = true
+                    }
+                }
+            }
+            if monClaude && path.hasPrefix(claudePrefix) {
+                if path.hasSuffix(".jsonl") || !URL(fileURLWithPath: path).lastPathComponent.contains(".") {
+                    delta.claudeDirty = true
+                }
+            }
+            if monCodex && path.hasPrefix(codexPrefix) {
+                if path.hasSuffix(".jsonl") || !URL(fileURLWithPath: path).lastPathComponent.contains(".") {
+                    delta.codexDirty = true
+                }
+            }
+        }
+
+        guard delta.hasAnyWork else { return }
+        pendingDirty.merge(delta)
+        scheduleCoalescedRefresh()
+    }
+
+    private func scheduleCoalescedRefresh() {
+        guard isMonitoringEnabled else { return }
+        if isRefreshing {
+            // Dirty state is preserved in `pendingDirty` and drained when the current refresh finishes.
+            return
+        }
+        debounceTask?.cancel()
+        let delayMs: UInt64 = isWorkingNow ? 200 : 350
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self else { return }
+            self.debounceTask = nil
+            self.refresh()
+        }
+    }
+
+    private func scheduleStateTransitionTimer(now: Date = Date()) {
+        stateTransitionTimer?.invalidate()
+        stateTransitionTimer = nil
+        guard isMonitoringEnabled else { return }
+
+        var earliestFire: Date? = nil
+        let monitorClaude = Defaults[.monitorClaudeCodeAgent]
+        let monitorCodex = Defaults[.monitorCodexAgent]
+
+        func consider(_ date: Date) {
+            if let current = earliestFire {
+                if date < current { earliestFire = date }
+            } else {
+                earliestFire = date
+            }
+        }
+
+        for entry in sessionCache.values {
+            guard !entry.turnAborted else { continue }
+            let age = max(0, now.timeIntervalSince(entry.lastEventDate))
+            let processRunning: Bool = {
+                switch entry.snapshot.kind {
+                case .antigravity: return true
+                case .claudeCode: return cachedRunningProcesses.claude
+                case .codex: return cachedRunningProcesses.codex
+                }
+            }()
+
+            if entry.turnComplete {
+                if age < 8.0 {
+                    consider(entry.lastEventDate.addingTimeInterval(8.15))
+                }
+            } else {
+                if entry.awaitingFirstResponse && age < 90.0 {
+                    consider(entry.lastEventDate.addingTimeInterval(90.15))
+                }
+                let pendingTool = entry.hasPendingTool ? (entry.snapshot.recentEvents.first?.toolName ?? "") : ""
+                let blockedOnUser = entry.hasPendingTool && (entry.rawPhase == .editing || Self.isUserPromptTool(pendingTool))
+                if blockedOnUser && age < 22.0 {
+                    consider(entry.lastEventDate.addingTimeInterval(22.15))
+                }
+                let activeLimit: TimeInterval = processRunning ? 600.0 : 45.0
+                if age < activeLimit {
+                    consider(entry.lastEventDate.addingTimeInterval(activeLimit + 0.15))
+                }
+            }
+        }
+
+        // If Claude or Codex monitoring is enabled and currently active, re-check process liveness every 10 s
+        // so exiting the CLI clears the active state even if no final transcript line was written.
+        let needsProcessRevalidate = (monitorClaude || monitorCodex) && isActive
+        if needsProcessRevalidate {
+            consider(now.addingTimeInterval(10.0))
+        }
+
+        guard let earliestFire else { return }
+        let delay = max(0.5, earliestFire.timeIntervalSince(now))
+        let nextTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isMonitoringEnabled else { return }
+                if needsProcessRevalidate && Date().timeIntervalSince(self.lastProcessCheckDate) >= 8.0 {
+                    self.refresh(allowCacheOnlyProcessCheck: true)
+                } else {
+                    self.resolveFromCacheOnly()
+                }
+            }
+        }
+        nextTimer.tolerance = min(1.0, delay * 0.15)
+        stateTransitionTimer = nextTimer
+    }
+
+    private func resolveFromCacheOnly() {
+        guard isMonitoringEnabled else { return }
+        let now = Date()
+        var combined: [AgentSessionSnapshot] = []
+
+        if Defaults[.monitorAntigravityAgent] {
+            let agEntries = diskCache.lastAntigravitySelectedIDs.compactMap { sessionCache["ag:\($0)"] }
+            combined.append(
+                contentsOf: Self.resolveAntigravitySnapshots(
+                    entries: agEntries,
+                    now: now,
+                    aborts: diskCache.lastAbortEvents
+                )
+            )
+        }
+        if Defaults[.monitorClaudeCodeAgent] {
+            for entry in sessionCache.values where entry.snapshot.kind == .claudeCode {
+                combined.append(
+                    Self.resolveSnapshot(
+                        from: entry,
+                        now: now,
+                        processRunning: cachedRunningProcesses.claude,
+                        turnAborted: entry.turnAborted
+                    )
+                )
+            }
+        }
+        if Defaults[.monitorCodexAgent] {
+            for entry in sessionCache.values where entry.snapshot.kind == .codex {
+                combined.append(
+                    Self.resolveSnapshot(
+                        from: entry,
+                        now: now,
+                        processRunning: cachedRunningProcesses.codex,
+                        turnAborted: entry.turnAborted
+                    )
+                )
+            }
+        }
+
+        combined.sort { lhs, rhs in
+            if lhs.isActive != rhs.isActive { return lhs.isActive && !rhs.isActive }
+            if lhs.isWorkingNow != rhs.isWorkingNow { return lhs.isWorkingNow && !rhs.isWorkingNow }
+            return lhs.lastUpdated > rhs.lastUpdated
+        }
+        let trimmed = Array(combined.prefix(6))
+        applyResolvedSnapshots(trimmed, now: now)
+    }
+
+    private func applyResolvedSnapshots(_ trimmed: [AgentSessionSnapshot], now: Date) {
+        let activeSessions = trimmed.filter { $0.isActive }
+        let anyActive = !activeSessions.isEmpty
+        let anyWorking = activeSessions.contains { $0.isWorkingNow }
+
+        AgentSpeechBubbleController.shared.announceTransitions(from: sessions, to: trimmed)
+        updateCompletionPulse(from: sessions, to: trimmed)
+        if sessions != trimmed { sessions = trimmed }
+        if isActive != anyActive { isActive = anyActive }
+        if isWorkingNow != anyWorking { isWorkingNow = anyWorking }
+        if activeAgentCount != activeSessions.count { activeAgentCount = activeSessions.count }
+        scheduleStateTransitionTimer(now: now)
+
+        // Auto-follow newest active session unless the user explicitly clicked a session
+        if let currentSelected = selectedSessionID,
+           !trimmed.contains(where: { $0.id == currentSelected }) {
+            selectedSessionID = nil
+        }
+        if let currentSelected = selectedSessionID,
+           selectionPinnedUntil < now,
+           let live = activeSessions.first,
+           !activeSessions.contains(where: { $0.id == currentSelected }) {
+            // The selected session went quiet while another agent is live: follow the live one
+            selectedSessionID = live.id
+        }
+        if selectedSessionID == nil,
+           let nextSelected = activeSessions.first?.id ?? trimmed.first?.id {
+            selectedSessionID = nextSelected
+        }
+        syncSummaryProperties()
     }
 
     private init() {
-        settingsCancellable = Defaults.publisher(keys: .showAgentsTab, .enableAgentLiveActivity, .agentSpeechBubbles)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.schedulePolling()
-                    if self.isMonitoringEnabled { self.refresh() }
-                }
+        settingsCancellable = Defaults.publisher(
+            keys: .showAgentsTab,
+            .monitorAntigravityAgent,
+            .monitorClaudeCodeAgent,
+            .monitorCodexAgent,
+            options: []
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.configureMonitoring(triggerFullRefresh: true)
             }
+        }
         if isMonitoringEnabled {
-            refresh()
-            schedulePolling()
+            configureMonitoring(triggerFullRefresh: true)
         }
     }
 
@@ -7301,49 +7746,139 @@ final class AntigravityAgentMonitor: ObservableObject {
         return startURL.path
     }
 
+    private nonisolated static func statAntigravityCandidate(
+        brainDir: URL,
+        id: String,
+        cutoff: Date
+    ) -> AntigravityCandidateInfo? {
+        let dir = brainDir.appendingPathComponent(id, isDirectory: true)
+        let logsDir = dir.appendingPathComponent(".system_generated/logs", isDirectory: true)
+        let transcript = logsDir.appendingPathComponent("transcript.jsonl")
+        guard let vals = try? transcript.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+              let modDate = vals.contentModificationDate else {
+            return nil
+        }
+        let fullTranscript = logsDir.appendingPathComponent("transcript_full.jsonl")
+        let fullVals = try? fullTranscript.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let hasFull = fullVals?.contentModificationDate != nil
+        let effectiveMod = max(modDate, fullVals?.contentModificationDate ?? .distantPast)
+        guard effectiveMod > cutoff else { return nil }
+        let effectiveSize = (vals.fileSize ?? 0) &+ (fullVals?.fileSize ?? 0)
+        return AntigravityCandidateInfo(
+            id: id,
+            url: transcript,
+            diffURL: hasFull ? fullTranscript : transcript,
+            isCompactDiff: !hasFull,
+            modDate: effectiveMod,
+            fileSize: effectiveSize
+        )
+    }
+
+    private nonisolated static func resolveAntigravitySnapshots(
+        entries: [CachedSessionEntry],
+        now: Date,
+        aborts: AntigravityAbortEvents
+    ) -> [AgentSessionSnapshot] {
+        entries.map { entry in
+            let superseded = entry.awaitingFirstResponse && entries.contains {
+                $0.snapshot.id != entry.snapshot.id && $0.firstEventDate > entry.lastEventDate
+            }
+            let cascadeID = String(entry.snapshot.id.dropFirst(3))
+            let canceledInLog: Bool = {
+                guard let cancelDate = aborts.perCascadeCancel[cascadeID] else { return false }
+                if let startDate = aborts.perCascadeStart[cascadeID], startDate > cancelDate {
+                    return false
+                }
+                // `created_at` in transcript.jsonl has 1s precision and a canceled tool may flush
+                // up to ~2.5s after CancelCascadeInvocation is logged.
+                let grace: TimeInterval = entry.awaitingFirstResponse ? 1.0 : 2.5
+                return cancelDate.addingTimeInterval(grace) >= entry.lastStepDate
+            }()
+            let failedInLog = aborts.globalError.map { $0 > entry.lastEventDate } ?? false
+            let aborted = entry.turnAborted || (!entry.turnComplete && (canceledInLog || failedInLog))
+            return resolveSnapshot(from: entry, now: now, promptSuperseded: superseded, turnAborted: aborted)
+        }
+    }
+
     private nonisolated static func parseAntigravitySessions(
         home: String,
         now: Date,
         dateParser: ISODateParser,
-        cache: inout [String: CachedSessionEntry]
+        dirty: DirtyState,
+        cache: inout [String: CachedSessionEntry],
+        diskCache: inout MonitorDiskCache
     ) -> [AgentSessionSnapshot] {
-        let brainDir = URL(fileURLWithPath: home).appendingPathComponent(".gemini/antigravity/brain")
-        guard let subdirs = try? FileManager.default.contentsOfDirectory(
-            at: brainDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-
-        var candidates: [(url: URL, diffURL: URL, isCompactDiff: Bool, id: String, modDate: Date, fileSize: Int)] = []
+        let brainDir = URL(fileURLWithPath: home).appendingPathComponent(".gemini/antigravity/brain", isDirectory: true)
         let cutoff = now.addingTimeInterval(-86_400)
-        for dir in subdirs {
-            let logsDir = dir.appendingPathComponent(".system_generated/logs")
-            let transcript = logsDir.appendingPathComponent("transcript.jsonl")
-            if let vals = try? transcript.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-               let modDate = vals.contentModificationDate,
-               modDate > cutoff {
-                let fullTranscript = logsDir.appendingPathComponent("transcript_full.jsonl")
-                let fullVals = try? fullTranscript.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                let hasFull = fullVals?.contentModificationDate != nil
-                let effectiveMod = max(modDate, fullVals?.contentModificationDate ?? .distantPast)
-                let effectiveSize = (vals.fileSize ?? 0) &+ (fullVals?.fileSize ?? 0)
-                candidates.append((
-                    url: transcript,
-                    diffURL: hasFull ? fullTranscript : transcript,
-                    isCompactDiff: !hasFull,
-                    id: dir.lastPathComponent,
-                    modDate: effectiveMod,
-                    fileSize: effectiveSize
-                ))
+        let brainModDate = (try? brainDir.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+
+        if dirty.fullAntigravityScan || diskCache.brainDirModDate == nil {
+            guard let subdirs = try? FileManager.default.contentsOfDirectory(
+                at: brainDir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                diskCache.antigravityCandidates.removeAll()
+                diskCache.lastAntigravitySelectedIDs = []
+                return []
             }
+            var rebuilt: [String: AntigravityCandidateInfo] = [:]
+            for dir in subdirs {
+                let id = dir.lastPathComponent
+                if let info = statAntigravityCandidate(brainDir: brainDir, id: id, cutoff: cutoff) {
+                    rebuilt[id] = info
+                }
+            }
+            diskCache.antigravityCandidates = rebuilt
+            diskCache.brainDirModDate = brainModDate
+        } else {
+            // If a new conversation directory was added or removed, discover only unknown IDs without re-stating all others.
+            if let brainModDate, brainModDate != diskCache.brainDirModDate {
+                if let subdirs = try? FileManager.default.contentsOfDirectory(
+                    at: brainDir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                ) {
+                    let existingIDs = Set(subdirs.map(\.lastPathComponent))
+                    diskCache.antigravityCandidates = diskCache.antigravityCandidates.filter { existingIDs.contains($0.key) }
+                    for id in existingIDs where diskCache.antigravityCandidates[id] == nil {
+                        if let info = statAntigravityCandidate(brainDir: brainDir, id: id, cutoff: cutoff) {
+                            diskCache.antigravityCandidates[id] = info
+                        }
+                    }
+                }
+                diskCache.brainDirModDate = brainModDate
+            }
+
+            // Incrementally stat only the exact conversation IDs that changed via FSEvents.
+            for id in dirty.antigravityIDs {
+                if let info = statAntigravityCandidate(brainDir: brainDir, id: id, cutoff: cutoff) {
+                    diskCache.antigravityCandidates[id] = info
+                } else {
+                    diskCache.antigravityCandidates.removeValue(forKey: id)
+                }
+            }
+
+            // Prune expired candidates older than 24 h.
+            diskCache.antigravityCandidates = diskCache.antigravityCandidates.filter { $0.value.modDate > cutoff }
         }
-        candidates.sort { $0.modDate > $1.modDate }
-        guard !candidates.isEmpty else { return [] }
+
+        let candidates = diskCache.antigravityCandidates.values.sorted { $0.modDate > $1.modDate }
+        guard !candidates.isEmpty else {
+            diskCache.lastAntigravitySelectedIDs = []
+            return []
+        }
 
         let inspected = Array(candidates.prefix(12))
-        let metadataByID = loadAntigravityMetadata(home: home, ids: inspected.map(\.id))
+        let metadataByID = loadAntigravityMetadataCached(
+            home: home,
+            ids: inspected.map(\.id),
+            metaDirty: dirty.antigravityMetaDirty || dirty.fullAntigravityScan,
+            diskCache: &diskCache
+        )
         let topLevelCandidates = inspected.filter { !(metadataByID[$0.id]?.isSubagent ?? false) }
-        let selectedCandidates = (topLevelCandidates.isEmpty ? inspected : topLevelCandidates).prefix(3)
+        let selectedCandidates = Array((topLevelCandidates.isEmpty ? inspected : topLevelCandidates).prefix(3))
+        diskCache.lastAntigravitySelectedIDs = selectedCandidates.map(\.id)
 
         var entries: [CachedSessionEntry] = []
         for candidate in selectedCandidates {
@@ -7743,36 +8278,109 @@ final class AntigravityAgentMonitor: ObservableObject {
         // A run killed by the user's Stop button (`CancelCascadeInvocation` / `RevertToCascadeStep`) or
         // by an executor error writes nothing more to its transcript, which would otherwise look mid-turn
         // for up to 10 minutes; those events only land in Antigravity's `cli-*.log`.
-        let aborts = entries.contains { !$0.turnComplete }
-            ? latestAntigravityAbortEvents(home: home, now: now)
-            : AntigravityAbortEvents()
-
-        return entries.map { entry in
-            let superseded = entry.awaitingFirstResponse && entries.contains {
-                $0.snapshot.id != entry.snapshot.id && $0.firstEventDate > entry.lastEventDate
-            }
-            let cascadeID = String(entry.snapshot.id.dropFirst(3))
-            let canceledInLog: Bool = {
-                guard let cancelDate = aborts.perCascadeCancel[cascadeID] else { return false }
-                if let startDate = aborts.perCascadeStart[cascadeID], startDate > cancelDate {
-                    return false
-                }
-                // `created_at` in transcript.jsonl has 1s precision and a canceled tool may flush
-                // up to ~2.5s after CancelCascadeInvocation is logged.
-                let grace: TimeInterval = entry.awaitingFirstResponse ? 1.0 : 2.5
-                return cancelDate.addingTimeInterval(grace) >= entry.lastStepDate
-            }()
-            let failedInLog = aborts.globalError.map { $0 > entry.lastEventDate } ?? false
-            let aborted = entry.turnAborted || (!entry.turnComplete && (canceledInLog || failedInLog))
-            return resolveSnapshot(from: entry, now: now, promptSuperseded: superseded, turnAborted: aborted)
+        let aborts: AntigravityAbortEvents
+        if entries.contains(where: { !$0.turnComplete }) {
+            aborts = latestAntigravityAbortEventsCached(
+                home: home,
+                now: now,
+                logsDirty: dirty.antigravityLogsDirty || dirty.fullAntigravityScan,
+                diskCache: &diskCache
+            )
+            diskCache.lastAbortEvents = aborts
+        } else {
+            aborts = AntigravityAbortEvents()
+            diskCache.lastAbortEvents = aborts
         }
+
+        return resolveAntigravitySnapshots(entries: entries, now: now, aborts: aborts)
     }
 
-    private struct AntigravitySummaryMeta {
+    private struct AntigravitySummaryMeta: Sendable {
         let title: String
         let workspaceName: String?
         let workspacePath: String?
         let isSubagent: Bool
+    }
+
+    /// Reads conversation titles, workspace paths, and parent-subagent links from Antigravity's local
+    /// `conversation_summaries.db` and `annotations/<id>.pbtxt` files, skipping SQLite and disk reads
+    /// whenever `(mtime, size)` of the DB, WAL, and `.pbtxt` files are unchanged.
+    private nonisolated static func loadAntigravityMetadataCached(
+        home: String,
+        ids: [String],
+        metaDirty: Bool,
+        diskCache: inout MonitorDiskCache
+    ) -> [String: AntigravitySummaryMeta] {
+        guard !ids.isEmpty else { return [:] }
+        let agDir = URL(fileURLWithPath: home).appendingPathComponent(".gemini/antigravity", isDirectory: true)
+        let annotationsDir = agDir.appendingPathComponent("annotations", isDirectory: true)
+        let dbURL = agDir.appendingPathComponent("conversation_summaries.db")
+        let dbWalURL = agDir.appendingPathComponent("conversation_summaries.db-wal")
+
+        var dbChanged = false
+        if metaDirty || diskCache.dbModDate == nil {
+            let dbVals = try? dbURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let walVals = try? dbWalURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let newDbMod = dbVals?.contentModificationDate
+            let newDbSize = dbVals?.fileSize ?? 0
+            let newWalMod = walVals?.contentModificationDate
+            let newWalSize = walVals?.fileSize ?? 0
+            dbChanged = (newDbMod != diskCache.dbModDate)
+                || (newDbSize != diskCache.dbSize)
+                || (newWalMod != diskCache.dbWalModDate)
+                || (newWalSize != diskCache.dbWalSize)
+            diskCache.dbModDate = newDbMod
+            diskCache.dbSize = newDbSize
+            diskCache.dbWalModDate = newWalMod
+            diskCache.dbWalSize = newWalSize
+        }
+
+        var idsToReload: [String] = []
+        var pbtxtStats: [String: (modDate: Date?, size: Int)] = [:]
+        var result: [String: AntigravitySummaryMeta] = [:]
+
+        for id in ids {
+            if !metaDirty, !dbChanged, let cached = diskCache.antigravityMetaByID[id] {
+                result[id] = cached.meta
+                continue
+            }
+            let pbtxtURL = annotationsDir.appendingPathComponent("\(id).pbtxt")
+            let pbVals = try? pbtxtURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let pbMod = pbVals?.contentModificationDate
+            let pbSize = pbVals?.fileSize ?? 0
+            pbtxtStats[id] = (pbMod, pbSize)
+
+            if !dbChanged,
+               let cached = diskCache.antigravityMetaByID[id],
+               cached.pbtxtModDate == pbMod,
+               cached.pbtxtSize == pbSize {
+                result[id] = cached.meta
+            } else {
+                idsToReload.append(id)
+            }
+        }
+
+        if !idsToReload.isEmpty {
+            let fresh = loadAntigravityMetadata(home: home, ids: idsToReload)
+            for id in idsToReload {
+                if let meta = fresh[id] {
+                    let stat = pbtxtStats[id] ?? (nil, 0)
+                    diskCache.antigravityMetaByID[id] = CachedAntigravityMeta(
+                        meta: meta,
+                        pbtxtModDate: stat.modDate,
+                        pbtxtSize: stat.size
+                    )
+                    result[id] = meta
+                }
+            }
+        }
+
+        // Bound metadata cache size to active candidates
+        let keepIDs = Set(diskCache.antigravityCandidates.keys).union(ids)
+        if diskCache.antigravityMetaByID.count > keepIDs.count + 16 {
+            diskCache.antigravityMetaByID = diskCache.antigravityMetaByID.filter { keepIDs.contains($0.key) }
+        }
+        return result
     }
 
     /// Reads conversation titles, workspace paths, and parent-subagent links from Antigravity's local
@@ -7926,10 +8534,32 @@ final class AntigravityAgentMonitor: ObservableObject {
         return nil
     }
 
-    private struct AntigravityAbortEvents {
+    private struct AntigravityAbortEvents: Sendable {
         var globalError: Date? = nil
         var perCascadeCancel: [String: Date] = [:]
         var perCascadeStart: [String: Date] = [:]
+
+        mutating func merge(_ other: AntigravityAbortEvents) {
+            if let err = other.globalError {
+                if globalError == nil || err > globalError! {
+                    globalError = err
+                }
+            }
+            for (k, v) in other.perCascadeCancel {
+                if let existing = perCascadeCancel[k] {
+                    if v > existing { perCascadeCancel[k] = v }
+                } else {
+                    perCascadeCancel[k] = v
+                }
+            }
+            for (k, v) in other.perCascadeStart {
+                if let existing = perCascadeStart[k] {
+                    if v > existing { perCascadeStart[k] = v }
+                } else {
+                    perCascadeStart[k] = v
+                }
+            }
+        }
     }
 
     private nonisolated static func parseGlogTimestamp(
@@ -7976,30 +8606,54 @@ final class AntigravityAgentMonitor: ObservableObject {
         return nil
     }
 
-    /// Scans Antigravity `cli-*.log` files written in the last 15 minutes for:
-    /// - per-conversation user stops (`CancelCascadeInvocation`, `Cancel requested for cascade`, `RevertToCascadeStep`),
-    /// - per-conversation new turn starts (`SEND_USER_CASCADE_MESSAGE_LATENCY`) to clear prior cancels,
-    /// - fatal executor errors (`E... agent executor error`).
-    private nonisolated static func latestAntigravityAbortEvents(home: String, now: Date) -> AntigravityAbortEvents {
-        let logDir = URL(fileURLWithPath: home).appendingPathComponent(".gemini/antigravity/log")
+    /// Cached wrapper around `cli-*.log` parsing: skips reading unchanged log files by `(mtime, size)`
+    /// and avoids listing the log directory at all when FSEvents reported no log changes.
+    private nonisolated static func latestAntigravityAbortEventsCached(
+        home: String,
+        now: Date,
+        logsDirty: Bool,
+        diskCache: inout MonitorDiskCache
+    ) -> AntigravityAbortEvents {
+        if !logsDirty && !diskCache.abortLogCache.isEmpty {
+            var merged = AntigravityAbortEvents()
+            for entry in diskCache.abortLogCache.values where now.timeIntervalSince(entry.modDate) < 900 {
+                merged.merge(entry.events)
+            }
+            return merged
+        }
+
+        let logDir = URL(fileURLWithPath: home).appendingPathComponent(".gemini/antigravity/log", isDirectory: true)
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: logDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return AntigravityAbortEvents() }
 
         let calendar = Calendar.current
         let year = calendar.component(.year, from: now)
-        var result = AntigravityAbortEvents()
+        var merged = AntigravityAbortEvents()
+        var activeNames: Set<String> = []
 
         for file in files where file.lastPathComponent.hasPrefix("cli-") && file.pathExtension == "log" {
-            guard let mod = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                  now.timeIntervalSince(mod) < 900 else { continue }
+            let vals = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            guard let mod = vals?.contentModificationDate, now.timeIntervalSince(mod) < 900 else { continue }
+            let size = vals?.fileSize ?? 0
+            let name = file.lastPathComponent
+            activeNames.insert(name)
+
+            if let cached = diskCache.abortLogCache[name],
+               cached.modDate == mod,
+               cached.fileSize == size {
+                merged.merge(cached.events)
+                continue
+            }
+
+            var fileEvents = AntigravityAbortEvents()
             for line in readTailLines(from: file, maxBytes: 131_072) {
                 if line.hasPrefix("E") && line.contains("agent executor error") {
                     if let date = parseGlogTimestamp(line, year: year, now: now, calendar: calendar) {
-                        if result.globalError == nil || date > result.globalError! {
-                            result.globalError = date
+                        if fileEvents.globalError == nil || date > fileEvents.globalError! {
+                            fileEvents.globalError = date
                         }
                     }
                 } else if line.contains("CancelCascadeInvocation requested:")
@@ -8007,25 +8661,29 @@ final class AntigravityAgentMonitor: ObservableObject {
                             || line.contains("RevertToCascadeStep requested:") {
                     if let cascadeID = extractAntigravityCascadeID(from: line),
                        let date = parseGlogTimestamp(line, year: year, now: now, calendar: calendar) {
-                        if let existing = result.perCascadeCancel[cascadeID] {
-                            if date > existing { result.perCascadeCancel[cascadeID] = date }
+                        if let existing = fileEvents.perCascadeCancel[cascadeID] {
+                            if date > existing { fileEvents.perCascadeCancel[cascadeID] = date }
                         } else {
-                            result.perCascadeCancel[cascadeID] = date
+                            fileEvents.perCascadeCancel[cascadeID] = date
                         }
                     }
                 } else if line.contains("SEND_USER_CASCADE_MESSAGE_LATENCY") {
                     if let cascadeID = extractAntigravityCascadeID(from: line),
                        let date = parseGlogTimestamp(line, year: year, now: now, calendar: calendar) {
-                        if let existing = result.perCascadeStart[cascadeID] {
-                            if date > existing { result.perCascadeStart[cascadeID] = date }
+                        if let existing = fileEvents.perCascadeStart[cascadeID] {
+                            if date > existing { fileEvents.perCascadeStart[cascadeID] = date }
                         } else {
-                            result.perCascadeStart[cascadeID] = date
+                            fileEvents.perCascadeStart[cascadeID] = date
                         }
                     }
                 }
             }
+            diskCache.abortLogCache[name] = CachedAbortLogEntry(modDate: mod, fileSize: size, events: fileEvents)
+            merged.merge(fileEvents)
         }
-        return result
+
+        diskCache.abortLogCache = diskCache.abortLogCache.filter { activeNames.contains($0.key) }
+        return merged
     }
 
     private nonisolated static func parseClaudeSessions(
@@ -8821,35 +9479,138 @@ final class AntigravityAgentMonitor: ObservableObject {
         return raw
     }
 
-    func refresh() {
+    func refresh(allowCacheOnlyProcessCheck: Bool = false) {
         guard isMonitoringEnabled, !isRefreshing else { return }
+
+        let monitorAntigravity = Defaults[.monitorAntigravityAgent]
+        let monitorClaude = Defaults[.monitorClaudeCodeAgent]
+        let monitorCodex = Defaults[.monitorCodexAgent]
+
+        let dirty: DirtyState
+        if pendingDirty.hasAnyWork {
+            dirty = pendingDirty
+            pendingDirty = DirtyState()
+        } else if allowCacheOnlyProcessCheck {
+            dirty = DirtyState()
+        } else {
+            dirty = .full(antigravity: monitorAntigravity, claude: monitorClaude, codex: monitorCodex)
+        }
+
         isRefreshing = true
         let initialCache = sessionCache
+        let initialDiskCache = diskCache
         let prevProcessCheckDate = lastProcessCheckDate
         let prevRunningProcesses = cachedRunningProcesses
-        let processCheckInterval: TimeInterval = isActive ? 4.0 : 10.0
+        let processCheckInterval: TimeInterval = isActive ? 8.0 : 15.0
 
-        Task.detached(priority: .utility) {
+        refreshTask?.cancel()
+        refreshTask = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
             let home = Self.realHomeDirectory()
             let now = Date()
             let dateParser = ISODateParser()
             var nextCache = initialCache
+            var nextDiskCache = initialDiskCache
 
             let runningProcesses: (claude: Bool, codex: Bool)
             let processCheckDate: Date
-            if now.timeIntervalSince(prevProcessCheckDate) >= processCheckInterval {
-                runningProcesses = Self.detectRunningAgentProcesses()
-                processCheckDate = now
+            if monitorClaude || monitorCodex {
+                if now.timeIntervalSince(prevProcessCheckDate) >= processCheckInterval {
+                    runningProcesses = Self.detectRunningAgentProcesses()
+                    processCheckDate = now
+                } else {
+                    runningProcesses = prevRunningProcesses
+                    processCheckDate = prevProcessCheckDate
+                }
             } else {
-                runningProcesses = prevRunningProcesses
-                processCheckDate = prevProcessCheckDate
+                runningProcesses = (false, false)
+                processCheckDate = .distantPast
             }
 
+            guard !Task.isCancelled else { return }
             var combined: [AgentSessionSnapshot] = []
-            combined.append(contentsOf: Self.parseClaudeSessions(home: home, now: now, dateParser: dateParser, processRunning: runningProcesses.claude, cache: &nextCache))
-            combined.append(contentsOf: Self.parseAntigravitySessions(home: home, now: now, dateParser: dateParser, cache: &nextCache))
-            combined.append(contentsOf: Self.parseCodexSessions(home: home, now: now, dateParser: dateParser, processRunning: runningProcesses.codex, cache: &nextCache))
 
+            if monitorClaude {
+                if dirty.claudeDirty || !nextCache.values.contains(where: { $0.snapshot.kind == .claudeCode }) {
+                    combined.append(
+                        contentsOf: Self.parseClaudeSessions(
+                            home: home,
+                            now: now,
+                            dateParser: dateParser,
+                            processRunning: runningProcesses.claude,
+                            cache: &nextCache
+                        )
+                    )
+                } else {
+                    for entry in nextCache.values where entry.snapshot.kind == .claudeCode {
+                        combined.append(
+                            Self.resolveSnapshot(
+                                from: entry,
+                                now: now,
+                                processRunning: runningProcesses.claude,
+                                turnAborted: entry.turnAborted
+                            )
+                        )
+                    }
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            if monitorAntigravity {
+                let agDirty = dirty.fullAntigravityScan
+                    || !dirty.antigravityIDs.isEmpty
+                    || dirty.antigravityMetaDirty
+                    || dirty.antigravityLogsDirty
+                if agDirty || nextDiskCache.brainDirModDate == nil {
+                    combined.append(
+                        contentsOf: Self.parseAntigravitySessions(
+                            home: home,
+                            now: now,
+                            dateParser: dateParser,
+                            dirty: dirty,
+                            cache: &nextCache,
+                            diskCache: &nextDiskCache
+                        )
+                    )
+                } else {
+                    let cachedEntries = nextDiskCache.lastAntigravitySelectedIDs.compactMap { nextCache["ag:\($0)"] }
+                    combined.append(
+                        contentsOf: Self.resolveAntigravitySnapshots(
+                            entries: cachedEntries,
+                            now: now,
+                            aborts: nextDiskCache.lastAbortEvents
+                        )
+                    )
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            if monitorCodex {
+                if dirty.codexDirty || !nextCache.values.contains(where: { $0.snapshot.kind == .codex }) {
+                    combined.append(
+                        contentsOf: Self.parseCodexSessions(
+                            home: home,
+                            now: now,
+                            dateParser: dateParser,
+                            processRunning: runningProcesses.codex,
+                            cache: &nextCache
+                        )
+                    )
+                } else {
+                    for entry in nextCache.values where entry.snapshot.kind == .codex {
+                        combined.append(
+                            Self.resolveSnapshot(
+                                from: entry,
+                                now: now,
+                                processRunning: runningProcesses.codex,
+                                turnAborted: entry.turnAborted
+                            )
+                        )
+                    }
+                }
+            }
+
+            guard !Task.isCancelled else { return }
             combined.sort { lhs, rhs in
                 if lhs.isActive != rhs.isActive { return lhs.isActive && !rhs.isActive }
                 if lhs.isWorkingNow != rhs.isWorkingNow { return lhs.isWorkingNow && !rhs.isWorkingNow }
@@ -8860,44 +9621,23 @@ final class AntigravityAgentMonitor: ObservableObject {
             let validKeys = Set(trimmed.map { $0.id })
             nextCache = nextCache.filter { validKeys.contains($0.key) }
 
-            let activeSessions = trimmed.filter { $0.isActive }
-            let anyActive = !activeSessions.isEmpty
-            let anyWorking = activeSessions.contains { $0.isWorkingNow }
             let updatedCache = nextCache
+            let updatedDiskCache = nextDiskCache
 
             await MainActor.run {
                 let mon = AntigravityAgentMonitor.shared
                 mon.isRefreshing = false
-                guard mon.isMonitoringEnabled else { return }
+                mon.refreshTask = nil
+                guard !Task.isCancelled, mon.isMonitoringEnabled else { return }
                 mon.sessionCache = updatedCache
+                mon.diskCache = updatedDiskCache
                 mon.lastProcessCheckDate = processCheckDate
                 mon.cachedRunningProcesses = runningProcesses
+                mon.applyResolvedSnapshots(trimmed, now: now)
 
-                AgentSpeechBubbleController.shared.announceTransitions(from: mon.sessions, to: trimmed)
-                mon.updateCompletionPulse(from: mon.sessions, to: trimmed)
-                if mon.sessions != trimmed { mon.sessions = trimmed }
-                if mon.isActive != anyActive { mon.isActive = anyActive }
-                if mon.isWorkingNow != anyWorking { mon.isWorkingNow = anyWorking }
-                if mon.activeAgentCount != activeSessions.count { mon.activeAgentCount = activeSessions.count }
-                mon.schedulePolling()
-
-                // Auto-follow newest active session unless the user explicitly clicked a session
-                if let currentSelected = mon.selectedSessionID,
-                   !trimmed.contains(where: { $0.id == currentSelected }) {
-                    mon.selectedSessionID = nil
+                if mon.pendingDirty.hasAnyWork {
+                    mon.scheduleCoalescedRefresh()
                 }
-                if let currentSelected = mon.selectedSessionID,
-                   mon.selectionPinnedUntil < Date(),
-                   let live = activeSessions.first,
-                   !activeSessions.contains(where: { $0.id == currentSelected }) {
-                    // The selected session went quiet while another agent is live: follow the live one
-                    mon.selectedSessionID = live.id
-                }
-                if mon.selectedSessionID == nil,
-                   let nextSelected = activeSessions.first?.id ?? trimmed.first?.id {
-                    mon.selectedSessionID = nextSelected
-                }
-                mon.syncSummaryProperties()
             }
         }
     }
@@ -14316,7 +15056,7 @@ final class AgentSpeechBubbleController: ObservableObject {
 
     /// Compares two refreshes of the agent monitor and announces sessions that just stopped working.
     func announceTransitions(from previous: [AgentSessionSnapshot], to current: [AgentSessionSnapshot]) {
-        guard Defaults[.agentSpeechBubbles], !previous.isEmpty else { return }
+        guard Defaults[.showAgentsTab], Defaults[.agentSpeechBubbles], !previous.isEmpty else { return }
         let previousByID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         for session in current {

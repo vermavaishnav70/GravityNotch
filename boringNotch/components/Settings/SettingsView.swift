@@ -1535,18 +1535,30 @@ struct ModulesSettingsView: View {
                 }
 
                 ClickableDisclosureGroup("Configure Coding Agents", isExpanded: $expandAgents) {
-                    Defaults.Toggle(key: .enableAgentLiveActivity) {
-                        Text("Show live coding agents in closed notch")
-                    }
-                    Defaults.Toggle(key: .agentSpeechBubbles) {
-                        Text("Speech bubble when an agent finishes or needs you")
-                    }
-                    Defaults.Toggle(key: .prioritizeAgentsOverPausedMusic) {
-                        Text("Prioritize agents when music is paused")
-                    }
-                    .disabled(!enableAgentLiveActivity)
-                    Defaults.Toggle(key: .openAgentsTabWhileWorking) {
-                        Text("Open the Agents tab while an agent is working")
+                    Group {
+                        Defaults.Toggle(key: .monitorAntigravityAgent) {
+                            Text("Monitor Antigravity")
+                        }
+                        Defaults.Toggle(key: .monitorClaudeCodeAgent) {
+                            Text("Monitor Claude Code")
+                        }
+                        Defaults.Toggle(key: .monitorCodexAgent) {
+                            Text("Monitor Codex")
+                        }
+                        Divider()
+                        Defaults.Toggle(key: .enableAgentLiveActivity) {
+                            Text("Show live coding agents in closed notch")
+                        }
+                        Defaults.Toggle(key: .agentSpeechBubbles) {
+                            Text("Speech bubble when an agent finishes or needs you")
+                        }
+                        Defaults.Toggle(key: .prioritizeAgentsOverPausedMusic) {
+                            Text("Prioritize agents when music is paused")
+                        }
+                        .disabled(!enableAgentLiveActivity)
+                        Defaults.Toggle(key: .openAgentsTabWhileWorking) {
+                            Text("Open the Agents tab while an agent is working")
+                        }
                     }
                     .disabled(!showAgentsTab)
                 }

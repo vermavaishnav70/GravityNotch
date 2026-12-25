@@ -158,6 +158,9 @@ extension Defaults.Keys {
     static let agentSpeechBubbles = Key<Bool>("agentSpeechBubbles", default: true)
     static let prioritizeAgentsOverPausedMusic = Key<Bool>("prioritizeAgentsOverPausedMusic", default: true)
     static let openAgentsTabWhileWorking = Key<Bool>("openAgentsTabWhileWorking", default: false)
+    static let monitorAntigravityAgent = Key<Bool>("monitorAntigravityAgent", default: true)
+    static let monitorClaudeCodeAgent = Key<Bool>("monitorClaudeCodeAgent", default: false)
+    static let monitorCodexAgent = Key<Bool>("monitorCodexAgent", default: false)
     
     // MARK: Appearance
     static let showClipboardTab = Key<Bool>("showClipboardTab", default: true)

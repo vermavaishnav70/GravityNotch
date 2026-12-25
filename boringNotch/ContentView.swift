@@ -89,6 +89,7 @@ struct ContentView: View {
         return !coordinator.expandingView.show
             && vm.notchState == .closed
             && musicAllowsAgent
+            && showAgentsTab
             && enableAgentLiveActivity
             && agentMonitor.isActive
             && !vm.hideOnClosed
@@ -794,7 +795,7 @@ struct ContentView: View {
                 alignment: .center
             )
             .overlay(alignment: .bottomTrailing) {
-                if enableAgentLiveActivity && agentMonitor.isActive {
+                if showAgentsTab && enableAgentLiveActivity && agentMonitor.isActive {
                     Circle()
                         .fill(agentMonitor.activeBrandColor)
                         .frame(width: 5.5, height: 5.5)
