@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/adrielakak/GravityNotch/releases/latest"><img src="https://img.shields.io/github/v/release/adrielakak/GravityNotch?label=release&color=1219ed" alt="Latest release"></a>
+  <a href="https://github.com/vermavaishnav70/GravityNotch/releases/latest"><img src="https://img.shields.io/github/v/release/vermavaishnav70/GravityNotch?label=release&color=1219ed" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-131569?logo=apple" alt="macOS 14+">
   <img src="https://img.shields.io/badge/Swift-SwiftUI-3a4ca2?logo=swift&logoColor=white" alt="Swift / SwiftUI">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/adrielakak/GravityNotch?color=0b10b8" alt="GPL-3.0 license"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/adrielakak/GravityNotch/releases/latest/download/GravityNotch.dmg"><b>⬇️ Download the DMG</b></a>
+  <a href="https://github.com/vermavaishnav70/GravityNotch/releases/latest/download/GravityNotch.dmg"><b>⬇️ Download the DMG</b></a>
   &nbsp;·&nbsp;
   <a href="https://adrielakak.github.io/GravityNotch/"><b>🌐 Website & demos</b></a>
   &nbsp;·&nbsp;
@@ -49,7 +49,7 @@
 
 ## ⬇️ Download for macOS
 
-**[Download GravityNotch.dmg](https://github.com/adrielakak/GravityNotch/releases/latest/download/GravityNotch.dmg)** (macOS 14 Sonoma or later · Apple Silicon and Intel)
+**[Download GravityNotch.dmg](https://github.com/vermavaishnav70/GravityNotch/releases/latest/download/GravityNotch.dmg)** (macOS 14 Sonoma or later · Apple Silicon)
 
 Or install with [Homebrew](https://brew.sh), launch the app once, then follow steps 2 and 3 below:
 
@@ -69,7 +69,7 @@ xattr -cr /Applications/GravityNotch.app
 
 Curious about a feature, a permission or what goes over the network? Everything is explained in the [documentation](https://adrielakak.github.io/GravityNotch/docs.html).
 
-All releases are available on the [Releases](https://github.com/adrielakak/GravityNotch/releases) page. Starting with **v1.2.6**, built-in Sparkle updates check and install new versions automatically from GitHub.
+All releases are available on the [Releases](https://github.com/vermavaishnav70/GravityNotch/releases) page. Starting with **v1.2.6**, built-in Sparkle updates check and install new versions automatically from GitHub.
 
 ---
 
