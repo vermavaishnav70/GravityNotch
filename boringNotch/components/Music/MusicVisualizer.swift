@@ -714,7 +714,7 @@ struct AudioSpectrumView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(paused: !controller.needsAnimationFrames || reduceMotion)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !controller.needsAnimationFrames || reduceMotion)) { timeline in
             let levels = controller.stepLevels(at: timeline.date, reduceMotion: reduceMotion)
 
             Canvas(opaque: false, rendersAsynchronously: false) { context, size in
